@@ -40,8 +40,10 @@ from app.modules.kpis.services import (
     calcular_metricas_globales_dia,
     calcular_resumen_kpis,
     calcular_tendencia,
+    guardar_reporte,
     listar_sesiones,
 )
+from app.modules.kpis.schemas import GuardarReporteRequest
 
 
 FECHA_INICIO = date(2026, 5, 5)
@@ -99,13 +101,16 @@ def _medicion(
     rsrq: int | None,
     sesion=None,
     tecnologia: int = 1,
+    nodo: int | None = None,
 ) -> tuple:
     """Construye una medición con el formato de
     `KpisRepository.obtener_secuencia_completa`:
     (cell_id, timestamp_medicion, rsrp_dbm, rssi, rsrq, rssnr,
-    execution_id, tecnologia, report_index).
+    execution_id, tecnologia, report_index, node_id).
+    `nodo` (node_id) por defecto es None: la identidad de la celda se
+    reduce a cell_id y los escenarios anteriores no cambian.
     """
-    return (celda, instante, None, rssi, rsrq, None, sesion or SESION_UNICA, tecnologia, None)
+    return (celda, instante, None, rssi, rsrq, None, sesion or SESION_UNICA, tecnologia, None, nodo)
 
 
 def _hora(dia: int, hora: int, minuto: int = 0, segundo: int = 0) -> datetime:
@@ -186,6 +191,49 @@ def test_resumen_celdas_distintas_respeta_el_filtro_de_tecnologia():
     resumen = calcular_resumen_kpis(FECHA_INICIO, FECHA_FIN, repositorio, tecnologia=[1])
 
     assert resumen.celdas_distintas == 2  # celdas 1 y 2 (LTE); la 99 (3G) no cuenta
+
+
+def test_resumen_usa_el_par_node_id_cell_id_como_identidad_de_celda():
+    """Recorrido (100, 5) -> (200, 5) -> (100, 5): las tres mediciones
+    comparten cell_id pero están en dos radiobases. Con el par se detectan
+    2 handovers (el segundo es ping-pong) y 2 celdas distintas; con solo
+    cell_id no habría ningún handover y una sola celda."""
+    secuencia = [
+        _medicion(5, _hora(5, 8, 0, 0), rssi=-90, rsrq=-12, nodo=100),
+        _medicion(5, _hora(5, 8, 0, 5), rssi=-85, rsrq=-11, nodo=200),
+        _medicion(5, _hora(5, 8, 0, 10), rssi=-80, rsrq=-10, nodo=100),
+    ]
+    repositorio = RepositorioKpisFalso(secuencia=secuencia, total_mediciones=3)
+
+    resumen = calcular_resumen_kpis(FECHA_INICIO, FECHA_FIN, repositorio)
+
+    assert resumen.total_handovers == 2
+    assert resumen.ping_pongs == 1
+    assert resumen.celdas_distintas == 2
+
+
+def test_guardar_reporte_registra_la_identificacion_de_celda_en_parametros():
+    """parametros_calculo del historial indica que la celda se identifica
+    por el par node_id + cell_id (lo arma el backend, no el frontend)."""
+    capturado = {}
+
+    class RepositorioReportesFalso:
+        """Captura los argumentos de `guardar_reporte_historial`."""
+
+        def guardar_reporte_historial(self, **datos):
+            """Guarda los argumentos y devuelve una fila falsa con ellos."""
+            capturado.update(datos)
+            return SimpleNamespace(id=uuid4(), fecha_generacion=_hora(6, 9), **datos)
+
+    datos = GuardarReporteRequest(
+        nombre_archivo="reporte.pdf", fecha_inicio=FECHA_INICIO, fecha_fin=FECHA_FIN,
+        tecnologia=[1], franja=[], sesion_label=[], periodicidad="diario",
+        periodo_seleccionado=None, resultados={},
+    )
+
+    guardar_reporte(RepositorioReportesFalso(), datos)
+
+    assert capturado["parametros_calculo"]["identificacion_celda"] == "node_id + cell_id"
 
 
 

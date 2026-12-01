@@ -172,7 +172,13 @@ class KpisRepository:
         """Secuencia de mediciones del rango, con todos los indicadores de
         señal necesarios para detectar handovers y clasificarlos:
         (cell_id, timestamp_medicion, rsrp_dbm, rssi, rsrq, rssnr,
-        execution_id, tecnologia, report_index).
+        execution_id, tecnologia, report_index, node_id).
+
+        `node_id` va al final (índice 9) para no mover las posiciones que ya
+        usaban services.py y las pruebas: la identidad de la celda es el par
+        (node_id, cell_id), porque en NetMonitor cell_id es el número LOCAL
+        de la celda dentro de su radiobase y se repite entre radiobases
+        distintas (ver `_misma_celda` en services.py).
 
         `sesion_label` es una lista opcional (ver `contar_mediciones`).
         `tecnologia` y `franja` NO se filtran aquí -- se aplican después de
@@ -205,6 +211,7 @@ class KpisRepository:
             HandoverRecord.execution_id,
             HandoverRecord.tecnologia,
             HandoverRecord.report_index,
+            HandoverRecord.node_id,
         ).filter(func.date(_en_hora_local(HandoverRecord.timestamp_medicion)).between(fecha_inicio, fecha_fin))
         if sesion_label:
             consulta = consulta.filter(

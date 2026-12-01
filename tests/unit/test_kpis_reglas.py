@@ -13,7 +13,7 @@ report_index) están en `test_kpis_repository.py`.
 Formato de cada medición (el mismo que devuelve
 `KpisRepository.obtener_secuencia_completa`):
     (cell_id, timestamp_medicion, rsrp_dbm, rssi, rsrq, rssnr,
-    execution_id, tecnologia, report_index)
+    execution_id, tecnologia, report_index, node_id)
 """
 
 from datetime import date, datetime, timedelta, timezone
@@ -34,7 +34,9 @@ from app.modules.kpis.services import (
     _filtrar_por_franja,
     _filtrar_por_tecnologia,
     _franja_horaria,
+    _identidad_celda,
     _limites_periodo,
+    _misma_celda,
 )
 
 
@@ -52,6 +54,7 @@ def _medicion(
     sesion=None,
     tecnologia: int = 1,
     report_index: int | None = None,
+    nodo: int | None = None,
 ) -> tuple:
     """Construye una medición con el formato de
     `KpisRepository.obtener_secuencia_completa`.
@@ -61,6 +64,9 @@ def _medicion(
     ninguna regla de KPIs de handover los usa (PHD y UHO solo usan RSSI y
     RSRQ). `sesion` por defecto es SESION_A -- la mayoría de las pruebas no
     les importa la sesión, solo las que prueban agrupación (ver más abajo).
+    `nodo` (node_id) por defecto es None: con None la identidad de la
+    celda se reduce a cell_id, así que las pruebas anteriores a la
+    identidad (node_id, cell_id) siguen probando lo mismo.
     """
     return (
         celda,
@@ -72,6 +78,7 @@ def _medicion(
         sesion or SESION_A,
         tecnologia,
         report_index,
+        nodo,
     )
 
 
@@ -296,6 +303,98 @@ def test_ping_pong_se_evalua_sobre_celdas_visitadas_no_sobre_mediciones():
     eventos, _ = _detectar_eventos_handover(_secuencia_de_celdas(1, 1, 2, 2, 2, 1))
 
     assert [evento["ping_pong"] for evento in eventos] == [False, True]
+
+
+# ---------------------------------------------------------------------------
+# Identidad de la celda: par (node_id, cell_id)
+# ---------------------------------------------------------------------------
+
+
+def test_mismo_cell_id_en_radiobases_distintas_cuenta_como_handover():
+    """cell_id es el número LOCAL de la celda dentro de su radiobase: el
+    mismo cell_id con node_id distinto es otra celda, así que el cambio sí
+    es un handover."""
+    secuencia = [_medicion(5, segundos=0, nodo=100), _medicion(5, segundos=1, nodo=200)]
+
+    eventos, _ = _detectar_eventos_handover(secuencia)
+
+    assert len(eventos) == 1
+    assert (eventos[0]["nodo"], eventos[0]["celda"]) == (200, 5)
+
+
+def test_mismo_par_node_id_cell_id_no_cuenta_como_handover():
+    """Mismo node_id y mismo cell_id es la misma celda: no hay handover."""
+    secuencia = [_medicion(5, segundos=0, nodo=100), _medicion(5, segundos=1, nodo=100)]
+
+    eventos, _ = _detectar_eventos_handover(secuencia)
+
+    assert eventos == []
+
+
+@pytest.mark.parametrize("nodo_origen, nodo_destino", [(None, 200), (100, None), (None, None)])
+def test_node_id_nulo_en_un_extremo_compara_solo_cell_id(nodo_origen, nodo_destino):
+    """Si node_id es nulo en alguno de los dos extremos, se compara solo
+    cell_id (criterio conservador): mismo cell_id -> no hay handover;
+    cell_id distinto -> sí lo hay."""
+    mismo_cell_id = [_medicion(5, segundos=0, nodo=nodo_origen), _medicion(5, segundos=1, nodo=nodo_destino)]
+    otro_cell_id = [_medicion(5, segundos=0, nodo=nodo_origen), _medicion(6, segundos=1, nodo=nodo_destino)]
+
+    assert _misma_celda(mismo_cell_id[0], mismo_cell_id[1]) is True
+    assert _detectar_eventos_handover(mismo_cell_id)[0] == []
+    assert len(_detectar_eventos_handover(otro_cell_id)[0]) == 1
+
+
+def test_ping_pong_entre_celdas_con_mismo_cell_id_y_distinto_node_id():
+    """A -> B -> A donde A = (100, 5) y B = (200, 5): comparten cell_id
+    pero son celdas distintas. Antes (solo cell_id) no se detectaba ningún
+    handover; con el par se detectan los dos saltos y el regreso es
+    ping-pong."""
+    secuencia = [
+        _medicion(5, segundos=0, nodo=100),
+        _medicion(5, segundos=1, nodo=200),
+        _medicion(5, segundos=2, nodo=100),
+    ]
+
+    eventos, _ = _detectar_eventos_handover(secuencia)
+
+    assert [evento["ping_pong"] for evento in eventos] == [False, True]
+
+
+def test_ping_pong_no_se_marca_si_regresa_al_mismo_cell_id_de_otra_radiobase():
+    """A -> B -> C con A = (100, 5), B = (200, 7), C = (300, 5): C comparte
+    cell_id con A pero es otra radiobase, así que no es un regreso a A."""
+    secuencia = [
+        _medicion(5, segundos=0, nodo=100),
+        _medicion(7, segundos=1, nodo=200),
+        _medicion(5, segundos=2, nodo=300),
+    ]
+
+    eventos, _ = _detectar_eventos_handover(secuencia)
+
+    assert [evento["ping_pong"] for evento in eventos] == [False, False]
+
+
+def test_celdas_distintas_se_cuentan_por_par_node_id_cell_id():
+    """Tres mediciones con el mismo cell_id en dos radiobases son 2 celdas
+    distintas (no 1); el mismo par repetido cuenta una sola vez."""
+    secuencia = [
+        _medicion(5, segundos=0, nodo=100),
+        _medicion(5, segundos=1, nodo=200),
+        _medicion(5, segundos=2, nodo=100),
+    ]
+
+    assert len({_identidad_celda(registro) for registro in secuencia}) == 2
+
+
+def test_cambio_no_observado_en_hueco_usa_el_par_node_id_cell_id():
+    """Un hueco de 11 s con el mismo cell_id pero distinto node_id antes y
+    después sí cuenta como cambio de celda no observado."""
+    secuencia = [_medicion(5, segundos=0, nodo=100), _medicion(5, segundos=11, nodo=200)]
+
+    eventos, cambios = _detectar_eventos_handover(secuencia)
+
+    assert eventos == []
+    assert cambios == 1
 
 
 # ---------------------------------------------------------------------------

@@ -66,6 +66,17 @@ la tecnología de origen Y la de destino están entre las seleccionadas. Ver
 filtrar antes de detectar podría quitar una medición "puente" de otra
 tecnología y unir dos mediciones que en la realidad no eran consecutivas,
 generando un handover falso.
+
+Identidad de la celda (dic 2026): una celda se identifica por el par
+(node_id, cell_id), no solo por cell_id. En los datos de NetMonitor,
+cell_id es el número LOCAL de la celda dentro de su radiobase (node_id) y
+se repite en radiobases distintas; comparar solo cell_id ocultaba cambios
+de celda reales (~10 % de los cambios LTE en una muestra). El par se usa en
+la detección de cambios de celda, en la secuencia de celdas visitadas del
+ping-pong, en el conteo de celdas distintas del resumen y en el conteo de
+cambios de celda no observados a través de huecos. Si node_id es nulo en
+alguno de los dos extremos de una comparación, se compara solo cell_id
+(criterio conservador: no inventar handovers). Ver `_misma_celda`.
 """
 
 import calendar
@@ -143,6 +154,15 @@ HUECO_MAXIMO_SEGUNDOS = 10
 # independiente, no un rebote de señal.
 PING_PONG_VENTANA_SEGUNDOS = 60
 
+# Criterio de identidad de la celda (ver docstring del módulo y
+# `_misma_celda`). Se guarda tal cual en parametros_calculo del historial
+# de reportes.
+IDENTIFICACION_CELDA = "node_id + cell_id"
+
+# Posiciones dentro de cada tupla de `KpisRepository.obtener_secuencia_completa`.
+INDICE_CELL_ID = 0
+INDICE_NODE_ID = 9
+
 
 _CONTADOR_VACIO = {
     "total": 0, "exitosos": 0, "fallidos": 0, "indeterminados": 0, "ping_pongs": 0,
@@ -198,8 +218,10 @@ def guardar_reporte(repositorio: KpisRepository, datos: GuardarReporteRequest) -
     `parametros_calculo` se arma aquí a partir de las constantes de este
     módulo, no lo manda el frontend -- así nunca puede desincronizarse de
     los umbrales con los que realmente se calculó (ver UHO_RSSI_MIN_DBM,
-    UHO_RSRQ_MIN_DB, HUECO_MAXIMO_SEGUNDOS, PING_PONG_VENTANA_SEGUNDOS)."""
+    UHO_RSRQ_MIN_DB, HUECO_MAXIMO_SEGUNDOS, PING_PONG_VENTANA_SEGUNDOS,
+    IDENTIFICACION_CELDA)."""
     parametros_calculo = {
+        "identificacion_celda": IDENTIFICACION_CELDA,
         "hueco_maximo_s": HUECO_MAXIMO_SEGUNDOS,
         "ping_pong_ventana_s": PING_PONG_VENTANA_SEGUNDOS,
         "uho_rssi_min_dbm": UHO_RSSI_MIN_DBM,
@@ -246,6 +268,31 @@ def _reporte_a_response(reporte) -> ReporteHistorialResponse:
 
 
 
+def _identidad_celda(registro: tuple) -> tuple:
+    """Identidad de la celda de una medición: el par (node_id, cell_id).
+
+    Si node_id es nulo, el par queda (None, cell_id) -- en el conteo de
+    celdas distintas cuenta como una celda propia, sin intentar adivinar a
+    qué radiobase pertenece."""
+    return (registro[INDICE_NODE_ID], registro[INDICE_CELL_ID])
+
+
+def _misma_celda(registro_a: tuple, registro_b: tuple) -> bool:
+    """Indica si dos mediciones están en la misma celda, comparando el par
+    (node_id, cell_id) -- cell_id solo se repite entre radiobases
+    distintas (ver docstring del módulo).
+
+    Si node_id es nulo en cualquiera de los dos extremos, se compara solo
+    cell_id: criterio conservador para no inventar un handover cuando no
+    se sabe si la radiobase cambió."""
+    if registro_a[INDICE_CELL_ID] != registro_b[INDICE_CELL_ID]:
+        return False
+    nodo_a, nodo_b = registro_a[INDICE_NODE_ID], registro_b[INDICE_NODE_ID]
+    if nodo_a is None or nodo_b is None:
+        return True
+    return nodo_a == nodo_b
+
+
 def _clasificar_handover(registro_anterior: tuple, registro_actual: tuple) -> str:
     """Clasifica un handover como exitoso/fallido/indeterminado usando el
     criterio PHD (ver docstring del módulo para la fórmula completa).
@@ -253,13 +300,13 @@ def _clasificar_handover(registro_anterior: tuple, registro_actual: tuple) -> st
     Cada tupla tiene el formato que devuelve
     `KpisRepository.obtener_secuencia_completa`:
     (cell_id, timestamp_medicion, rsrp_dbm, rssi, rsrq, rssnr,
-    execution_id, tecnologia, report_index).
+    execution_id, tecnologia, report_index, node_id).
     `registro_anterior` = celda de ORIGEN, `registro_actual` = celda de
     DESTINO -- ese orden importa para la fórmula PHD (rssi_destino vs
     rssi_origen, no al revés).
     """
-    _, _, _, rssi_origen, rsrq_origen, _, _, tecnologia_origen, _ = registro_anterior
-    _, _, _, rssi_destino, rsrq_destino, _, _, tecnologia_destino, _ = registro_actual
+    rssi_origen, rsrq_origen, tecnologia_origen = registro_anterior[3], registro_anterior[4], registro_anterior[7]
+    rssi_destino, rsrq_destino, tecnologia_destino = registro_actual[3], registro_actual[4], registro_actual[7]
 
 
     if tecnologia_origen != TECNOLOGIA_LTE or tecnologia_destino != TECNOLOGIA_LTE:
@@ -282,7 +329,7 @@ def _es_uho(registro_origen: tuple) -> bool | None:
     Devuelve None si el origen no es LTE o si le falta RSSI/RSRQ: no se
     puede evaluar, no cuenta ni como UHO ni como "no UHO".
     """
-    _, _, _, rssi_origen, rsrq_origen, _, _, tecnologia_origen, _ = registro_origen
+    rssi_origen, rsrq_origen, tecnologia_origen = registro_origen[3], registro_origen[4], registro_origen[7]
 
     if tecnologia_origen != TECNOLOGIA_LTE:
         return None
@@ -301,7 +348,8 @@ def _dividir_en_tramos(secuencia: list[tuple]) -> tuple[list[list[tuple]], int]:
     cosa (incluido un cambio de celda) sin quedar registrada.
 
     Devuelve los tramos y, aparte, cuántos de los cortes POR HUECO (no
-    los de cambio de sesión) tenían una celda distinta antes y después:
+    los de cambio de sesión) tenían una celda distinta antes y después
+    (par node_id + cell_id, ver `_misma_celda`):
     son cambios de celda que probablemente ocurrieron pero no se pueden
     contar como handover porque no hay mediciones de por medio que lo
     confirmen.
@@ -318,7 +366,7 @@ def _dividir_en_tramos(secuencia: list[tuple]) -> tuple[list[list[tuple]], int]:
 
         corta = not misma_sesion or hueco_segundos > HUECO_MAXIMO_SEGUNDOS
         if corta:
-            if misma_sesion and actual[0] != anterior[0]:
+            if misma_sesion and not _misma_celda(anterior, actual):
                 cambios_celda_no_observados += 1
             tramos.append([])
         tramos[-1].append(actual)
@@ -334,27 +382,33 @@ def _detectar_eventos_en_tramo(tramo: list[tuple]) -> list[dict]:
     hueco, porque `celdas_visitadas` arranca de cero en cada tramo -- y
     solo si el regreso ocurre dentro de PING_PONG_VENTANA_SEGUNDOS desde
     la ida (ver docstring del módulo).
+
+    La celda se identifica por el par (node_id, cell_id) mediante
+    `_misma_celda`, tanto para detectar el cambio como para comparar las
+    celdas visitadas del ping-pong. `celdas_visitadas` guarda la PRIMERA
+    medición en cada celda visitada (no solo su cell_id) para poder
+    aplicar esa misma comparación.
     """
     eventos: list[dict] = []
     if len(tramo) < 2:
         return eventos
 
-    celda_actual = tramo[0][0]
-    celdas_visitadas = [celda_actual]
+    registro_celda_actual = tramo[0]
+    celdas_visitadas = [registro_celda_actual]
 
     for indice in range(1, len(tramo)):
         registro_origen = tramo[indice - 1]
         registro_actual = tramo[indice]
-        celda_nueva = registro_actual[0]
 
-        if celda_nueva == celda_actual:
+        if _misma_celda(registro_celda_actual, registro_actual):
             continue
 
-        celdas_visitadas.append(celda_nueva)
+        celdas_visitadas.append(registro_actual)
         eventos.append(
             {
                 "timestamp": registro_actual[1].astimezone(ZONA_HORARIA_ORIGEN),
-                "celda": celda_nueva,
+                "celda": registro_actual[INDICE_CELL_ID],
+                "nodo": registro_actual[INDICE_NODE_ID],
                 "clasificacion": _clasificar_handover(registro_origen, registro_actual),
                 "uho": _es_uho(registro_origen),
                 "tecnologia_origen": registro_origen[7],
@@ -363,7 +417,7 @@ def _detectar_eventos_en_tramo(tramo: list[tuple]) -> list[dict]:
             }
         )
 
-        celda_actual = celda_nueva
+        registro_celda_actual = registro_actual
 
     # Ping-pong = patrón A -> B -> A sobre las CELDAS VISITADAS (no sobre la
     # secuencia cruda de mediciones), Y el regreso ocurre dentro de
@@ -372,7 +426,7 @@ def _detectar_eventos_en_tramo(tramo: list[tuple]) -> list[dict]:
     # corresponde a eventos[k-1]: el evento de ida es eventos[indice-2], el
     # de regreso (el que se marca) es eventos[indice-1].
     for indice in range(2, len(celdas_visitadas)):
-        if celdas_visitadas[indice] != celdas_visitadas[indice - 2]:
+        if not _misma_celda(celdas_visitadas[indice], celdas_visitadas[indice - 2]):
             continue
         evento_ida = eventos[indice - 2]
         evento_regreso = eventos[indice - 1]
@@ -488,8 +542,10 @@ def calcular_resumen_kpis(
     secuencia = repositorio.obtener_secuencia_completa(fecha_inicio, fecha_fin, sesion_label)
     total_mediciones = repositorio.contar_mediciones(fecha_inicio, fecha_fin, tecnologia, franja, sesion_label)
     conjunto_tecnologia = set(tecnologia) if tecnologia else None
+    # Celdas distintas = pares (node_id, cell_id) distintos, no cell_id
+    # sueltos (ver `_identidad_celda`).
     celdas_distintas = len({
-        registro[0] for registro in secuencia
+        _identidad_celda(registro) for registro in secuencia
         if conjunto_tecnologia is None or registro[7] in conjunto_tecnologia
     })
     eventos_detectados, cambios_celda_no_observados = _detectar_eventos_handover(secuencia)
